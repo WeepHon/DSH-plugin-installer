@@ -319,16 +319,26 @@ function Get-PatchInsertIds {
     param([string]$PatchPath)
     $ids = New-Object System.Collections.ArrayList
     if (-not $PatchPath -or -not (Test-Path -LiteralPath $PatchPath)) { return @() }
+    try {
+        $parsedIds = @(Get-PatchInsertEntries -PatchPath $PatchPath | ForEach-Object { $_.Id } | Where-Object { $_ })
+        if ($parsedIds.Count) { return ($parsedIds | Select-Object -Unique) }
+    } catch {
+        # Preserve legacy ID discovery if a bundle uses unsupported YAML syntax.
+    }
     $inInsert = $false
-    foreach ($raw in (Get-Content -LiteralPath $PatchPath -ErrorAction SilentlyContinue)) {
-        $line = ([string]$raw).TrimEnd()
-        if ($line -match '^\s*#' -or $line.Trim().Length -eq 0) { continue }
-        if ($line -match '^\-\s*insert:\s*$') { $inInsert = $true; continue }
-        if ($line -match '^\-') { $inInsert = $false; continue }
+    $entryIndent = -1
+    foreach ($raw in (Get-Content -LiteralPath $PatchPath -Encoding UTF8 -ErrorAction SilentlyContinue)) {
+        $line = (Remove-YamlInlineComment ([string]$raw)).TrimEnd()
+        if ($line.Trim().Length -eq 0) { continue }
+        if ($line -match '^(?:-\s+)?insert:\s*$') { $inInsert = $true; $entryIndent = -1; continue }
+        if ($line -match '^\S') { $inInsert = $false; continue }
         if (-not $inInsert) { continue }
-        $m = [regex]::Match($line, '^\s*\-\s*id:\s*(.+?)\s*$')
+        $m = [regex]::Match($line, '^(\s*)-\s*id:\s*(.+?)\s*$')
         if ($m.Success) {
-            $id = $m.Groups[1].Value.Trim()
+            $indent = $m.Groups[1].Length
+            if ($entryIndent -lt 0) { $entryIndent = $indent }
+            if ($indent -ne $entryIndent) { continue }
+            $id = $m.Groups[2].Value.Trim()
             $id = $id -replace "^['""]", '' -replace "['""]$", ''
             [void]$ids.Add($id)
         }
@@ -710,40 +720,355 @@ function Uninstall-PluginManual {
 }
 
 # ------------------------------------------------------------------ cordis.patch.yml 开关
+# [patch: merge-bundle-config]
+# 写 profile 覆盖前，先读插件包内 cordis.patch.yml 的 insert[].config，
+# 把 enabled: true 深合并进去，再写成完整 config。
+# 原因：profile 里同 id 的条目会整体替换 bundle 的 config（不是深合并），
+# 只写 enabled 会把包内的 models / maxRetries / debugLog 等默认值冲掉。
+$script:YamlMapKeyPattern = '(?:''(?:[^'']|'''')*''|"(?:[^"\\]|\\.)*"|[^\[\]{},:''"\s][^:]*?)'
+
+function Remove-YamlInlineComment {
+    param([string]$Line)
+    $quote = [char]0
+    for ($i = 0; $i -lt $Line.Length; $i++) {
+        $ch = $Line[$i]
+        if ($quote -eq [char]0) {
+            if ($ch -eq "'" -or $ch -eq '"') { $quote = $ch; continue }
+            if ($ch -eq '#' -and ($i -eq 0 -or [char]::IsWhiteSpace($Line[$i - 1]))) { return $Line.Substring(0, $i) }
+        } elseif ($quote -eq '"' -and $ch -eq '\') {
+            $i++
+        } elseif ($ch -eq $quote) {
+            if ($quote -eq "'" -and $i + 1 -lt $Line.Length -and $Line[$i + 1] -eq $quote) { $i++; continue }
+            $quote = [char]0
+        }
+    }
+    return $Line
+}
+
+function Split-YamlFlow {
+    param([string]$Text, [char]$Separator)
+    $parts = New-Object System.Collections.ArrayList
+    $depth = 0
+    $quote = [char]0
+    $start = 0
+    for ($i = 0; $i -lt $Text.Length; $i++) {
+        $ch = $Text[$i]
+        if ($quote -ne [char]0) {
+            if ($quote -eq '"' -and $ch -eq '\') {
+                $i++
+            } elseif ($ch -eq $quote) {
+                if ($quote -eq "'" -and $i + 1 -lt $Text.Length -and $Text[$i + 1] -eq $quote) { $i++; continue }
+                $quote = [char]0
+            }
+            continue
+        }
+        if ($ch -eq "'" -or $ch -eq '"') { $quote = $ch; continue }
+        if ($ch -eq '[' -or $ch -eq '{') { $depth++; continue }
+        if ($ch -eq ']' -or $ch -eq '}') { $depth--; continue }
+        if ($ch -eq $Separator -and $depth -eq 0) {
+            [void]$parts.Add($Text.Substring($start, $i - $start))
+            $start = $i + 1
+        }
+    }
+    [void]$parts.Add($Text.Substring($start))
+    return ,$parts.ToArray()
+}
+
+function ConvertFrom-YamlScalar {
+    param([string]$Text)
+    $t = $Text.Trim()
+    if ($t -eq '' -or $t -eq '~' -or $t -ieq 'null') { return $null }
+    if ($t -ieq 'true') { return $true }
+    if ($t -ieq 'false') { return $false }
+    if ($t -match '^[+-]?[0-9]+$') { return [long]$t }
+    if ($t -match '^[+-]?(?:(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)$') {
+        return [double]::Parse($t, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($t.StartsWith('[') -and $t.EndsWith(']')) {
+        $inner = $t.Substring(1, $t.Length - 2)
+        $items = New-Object System.Collections.ArrayList
+        foreach ($p in (Split-YamlFlow -Text $inner -Separator ',')) {
+            $s = ([string]$p).Trim()
+            if ($s.Length -eq 0) { continue }
+            [void]$items.Add((ConvertFrom-YamlScalar $s))
+        }
+        Write-Output -NoEnumerate $items.ToArray()
+        return
+    }
+    if ($t.StartsWith('{') -and $t.EndsWith('}')) {
+        $inner = $t.Substring(1, $t.Length - 2)
+        $map = [ordered]@{}
+        foreach ($p in (Split-YamlFlow -Text $inner -Separator ',')) {
+            $pair = ([string]$p).Trim()
+            if ($pair.Length -eq 0) { continue }
+            $m = [regex]::Match($pair, '^(' + $script:YamlMapKeyPattern + '):\s*(.*)$')
+            if (!$m.Success) { throw '不支持的 YAML 行内映射。' }
+            $key = [string](ConvertFrom-YamlScalar $m.Groups[1].Value)
+            if ($map.Contains($key)) { throw 'YAML 行内映射存在重复键。' }
+            $map[$key] = ConvertFrom-YamlScalar $m.Groups[2].Value
+        }
+        return $map
+    }
+    if ($t.Length -ge 2 -and $t[0] -eq "'" -and $t[$t.Length - 1] -eq "'") {
+        return ($t.Substring(1, $t.Length - 2) -replace "''", "'")
+    }
+    if ($t.Length -ge 2 -and $t[0] -eq '"' -and $t[$t.Length - 1] -eq '"') {
+        return (ConvertFrom-Json -InputObject $t -ErrorAction Stop)
+    }
+    if ($t -match '^[|>!&*\[\]{}`"'']|^(?:0[xob][0-9a-f]+|[+-]?\.(?:inf|nan))$') {
+        throw '包内配置包含不支持的 YAML 标量。'
+    }
+    return $t
+}
+
+function Read-YamlBlock {
+    param($Items, [ref]$Index, [int]$Indent)
+    $i = $Index.Value
+    if ($i -ge $Items.Count -or $Items[$i].Indent -lt $Indent) { return $null }
+    $text = [string]$Items[$i].Text
+    if ($text -eq '-' -or $text.StartsWith('- ')) {
+        return ,(Read-YamlSequence -Items $Items -Index $Index -Indent $Indent)
+    }
+    return (Read-YamlMap -Items $Items -Index $Index -Indent $Indent)
+}
+
+function Read-YamlMap {
+    param($Items, [ref]$Index, [int]$Indent)
+    $map = [ordered]@{}
+    while ($Index.Value -lt $Items.Count) {
+        $item = $Items[$Index.Value]
+        if ($item.Indent -ne $Indent) { break }
+        $text = [string]$item.Text
+        if ($text -eq '-' -or $text.StartsWith('- ')) { break }
+        $m = [regex]::Match($text, '^(' + $script:YamlMapKeyPattern + '):(?:\s+(.*))?$')
+        if (-not $m.Success) { throw '不支持的 YAML 块映射。' }
+        $key = [string](ConvertFrom-YamlScalar $m.Groups[1].Value)
+        if ($map.Contains($key)) { throw 'YAML 块映射存在重复键。' }
+        $rest = $m.Groups[2].Value.Trim()
+        $Index.Value = $Index.Value + 1
+        if ($rest.Length -eq 0) {
+            if ($Index.Value -lt $Items.Count -and $Items[$Index.Value].Indent -gt $Indent) {
+                $map[$key] = Read-YamlBlock -Items $Items -Index $Index -Indent $Items[$Index.Value].Indent
+            } else {
+                $map[$key] = $null
+            }
+        } else {
+            $map[$key] = ConvertFrom-YamlScalar $rest
+        }
+    }
+    return $map
+}
+
+function Read-YamlSequence {
+    param($Items, [ref]$Index, [int]$Indent)
+    $list = New-Object System.Collections.ArrayList
+    while ($Index.Value -lt $Items.Count) {
+        $item = $Items[$Index.Value]
+        if ($item.Indent -ne $Indent) { break }
+        $text = [string]$item.Text
+        if (-not ($text -eq '-' -or $text.StartsWith('- '))) { break }
+        $rest = if ($text -eq '-') { '' } else { $text.Substring(2).Trim() }
+        if ($rest.Length -eq 0) {
+            $Index.Value = $Index.Value + 1
+            if ($Index.Value -lt $Items.Count -and $Items[$Index.Value].Indent -gt $Indent) {
+                [void]$list.Add((Read-YamlBlock -Items $Items -Index $Index -Indent $Items[$Index.Value].Indent))
+            } else {
+                [void]$list.Add($null)
+            }
+            continue
+        }
+        $m = [regex]::Match($rest, '^' + $script:YamlMapKeyPattern + ':(?:\s+.*)?$')
+        if ($m.Success) {
+            # "- key: value" 折叠成 map 的起始行
+            $item.Text = $rest
+            $item.Indent = $Indent + 2
+            [void]$list.Add((Read-YamlMap -Items $Items -Index $Index -Indent ($Indent + 2)))
+        } else {
+            [void]$list.Add((ConvertFrom-YamlScalar $rest))
+            $Index.Value = $Index.Value + 1
+        }
+    }
+    Write-Output -NoEnumerate $list.ToArray()
+}
+
+function ConvertFrom-SimpleYaml {
+    param([string[]]$Lines)
+    $items = New-Object System.Collections.ArrayList
+    foreach ($raw in @($Lines)) {
+        $line = Remove-YamlInlineComment ([string]$raw)
+        if ($line.Trim().Length -eq 0) { continue }
+        $indent = [regex]::Match($line, '^\s*').Value.Length
+        [void]$items.Add([pscustomobject]@{ Indent = $indent; Text = $line.Trim() })
+    }
+    if ($items.Count -eq 0) { return $null }
+    $i = 0
+    $value = Read-YamlBlock -Items $items -Index ([ref]$i) -Indent $items[0].Indent
+    if ($i -ne $items.Count) { throw '存在无法解析的 YAML 行。' }
+    if ($value -is [array]) { return ,$value }
+    return $value
+}
+
+function Get-PatchInsertEntries {
+    param([string]$PatchPath)
+    if (-not $PatchPath -or -not (Test-Path -LiteralPath $PatchPath)) { return @() }
+    $doc = ConvertFrom-SimpleYaml -Lines @(Get-Content -LiteralPath $PatchPath -Encoding UTF8)
+    $roots = New-Object System.Collections.ArrayList
+    if ($doc -is [System.Collections.IDictionary]) { [void]$roots.Add($doc) }
+    elseif ($doc -is [System.Collections.IList] -and -not ($doc -is [string])) { foreach ($r in $doc) { [void]$roots.Add($r) } }
+
+    $entries = New-Object System.Collections.ArrayList
+    foreach ($root in $roots) {
+        if (-not ($root -is [System.Collections.IDictionary]) -or -not $root.Contains('insert')) { continue }
+        foreach ($entry in @($root['insert'])) {
+            if ($entry -is [System.Collections.IDictionary] -and $entry.Contains('id')) {
+                [void]$entries.Add([pscustomobject]@{
+                    Id     = [string]$entry['id']
+                    Name   = if ($entry.Contains('name')) { [string]$entry['name'] } else { '' }
+                    Config = if ($entry.Contains('config')) { $entry['config'] } else { $null }
+                })
+            }
+        }
+    }
+    $entries.ToArray()
+}
+
+function Merge-YamlDeep {
+    param($Base, $Overlay)
+    $out = [ordered]@{}
+    if ($Overlay -is [System.Collections.IDictionary]) {
+        foreach ($k in $Overlay.Keys) {
+            if ($Base -is [System.Collections.IDictionary] -and $Base.Contains($k) -and
+                $Base[$k] -is [System.Collections.IDictionary] -and $Overlay[$k] -is [System.Collections.IDictionary]) {
+                $out[$k] = Merge-YamlDeep -Base $Base[$k] -Overlay $Overlay[$k]
+            } else {
+                $out[$k] = $Overlay[$k]
+            }
+        }
+    }
+    if ($Base -is [System.Collections.IDictionary]) {
+        foreach ($k in $Base.Keys) {
+            if (-not $out.Contains($k)) { $out[$k] = $Base[$k] }
+        }
+    }
+    return $out
+}
+
+function Format-YamlScalar {
+    param($Value)
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
+    if ($Value -is [double]) { return $Value.ToString('R', [Globalization.CultureInfo]::InvariantCulture) }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [decimal]) { return ([string]$Value) }
+    $s = [string]$Value
+    if ($s -match '[\x00-\x1f]') { return (ConvertTo-Json -InputObject $s -Compress) }
+    return "'" + ($s -replace "'", "''") + "'"
+}
+
+function Format-YamlArrayInline {
+    param($Array)
+    $parts = New-Object System.Collections.ArrayList
+    foreach ($v in @($Array)) {
+        if ($v -is [System.Collections.IDictionary] -or $v -is [System.Collections.IList]) { return $null }
+        [void]$parts.Add((Format-YamlScalar $v))
+    }
+    return ('[' + ($parts.ToArray() -join ', ') + ']')
+}
+
+function Format-YamlValue {
+    param($Value, [int]$Indent, [string]$Prefix)
+    $line = (' ' * $Indent) + $Prefix
+    if ($Value -is [System.Collections.IDictionary]) {
+        if ($Value.Count -eq 0) { return ($line + ' {}') }
+        $line
+        foreach ($key in $Value.Keys) {
+            Format-YamlValue -Value $Value[$key] -Indent ($Indent + 2) -Prefix ((Format-YamlScalar $key) + ':')
+        }
+        return
+    }
+    if ($Value -is [System.Collections.IList]) {
+        $inline = Format-YamlArrayInline $Value
+        if ($inline) { return ($line + ' ' + $inline) }
+        $line
+        foreach ($item in $Value) {
+            Format-YamlValue -Value $item -Indent ($Indent + 2) -Prefix '-'
+        }
+        return
+    }
+    return ($line + ' ' + (Format-YamlScalar $Value))
+}
 
 function Add-ProfilePatchEntry {
     param($Info, [string]$ProfileName)
     $profile = Get-DshProfileInfo -Name $ProfileName
     if (-not $profile.Initialized) { return '配置未初始化，跳过开关写入' }
     $patchPath = Join-Path $profile.Dir 'cordis.patch.yml'
-    Backup-ProfileFile -ProfileDir $profile.Dir -FileName 'cordis.patch.yml' | Out-Null
-
     $lines = @()
     if (Test-Path -LiteralPath $patchPath) {
-        $lines = @(Get-Content -LiteralPath $patchPath)
+        $lines = @(Get-Content -LiteralPath $patchPath -Encoding UTF8)
     } else {
         $lines = @('# 由 DSH 插件安装器创建：插件功能开关')
     }
-    $text = ($lines -join "`n")
+    $existingIds = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    try {
+        $existing = ConvertFrom-SimpleYaml -Lines $lines
+        foreach ($entry in $existing) {
+            if ($entry -is [System.Collections.IDictionary] -and $entry.Contains('id')) {
+                [void]$existingIds.Add([string]$entry['id'])
+            }
+        }
+    } catch {
+        # A profile can contain Loader expressions that the subset parser does not read.
+        foreach ($line in $lines) {
+            $match = [regex]::Match((Remove-YamlInlineComment $line), '^-[ \t]+id:[ \t]+(.+)$')
+            if ($match.Success) {
+                try { [void]$existingIds.Add([string](ConvertFrom-YamlScalar $match.Groups[1].Value)) } catch { }
+            }
+        }
+    }
 
     $ids = @($Info.InsertIds)
     if (@($ids).Count -eq 0) { $ids = @($Info.Name) }
 
+    # 读包内 cordis.patch.yml 的 insert[].config，作为合并基底
+    $bundleById = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    if ($Info.PatchPath -and (Test-Path -LiteralPath $Info.PatchPath)) {
+        try {
+            foreach ($e in @(Get-PatchInsertEntries -PatchPath $Info.PatchPath)) {
+                if ($e.Id) { $bundleById[$e.Id] = $e }
+            }
+        } catch {
+            Write-InstallLog ('读取包内 cordis.patch.yml 失败，退回只写 enabled：' + $_.Exception.Message) 'warn'
+        }
+    }
+
     $added = @()
     foreach ($id in $ids) {
         if (-not $id) { continue }
-        if ($text -match ('(?m)^\s*\-\s*id:\s*' + [regex]::Escape($id) + '\s*$')) {
+        if (-not $existingIds.Add($id)) {
             Write-InstallLog "cordis.patch.yml 里已存在 id=$id 的配置行，保留用户设置" 'ok'
             continue
         }
+
+        $mergedConfig = $null
+        if ($bundleById.ContainsKey($id)) {
+            $baseConfig = $bundleById[$id].Config
+            if ($baseConfig -is [System.Collections.IDictionary] -and $baseConfig.Count -gt 0) {
+                $mergedConfig = Merge-YamlDeep -Base $baseConfig -Overlay ([ordered]@{ enabled = $true })
+                Write-InstallLog ("合并包内默认配置：id=$id（$($mergedConfig.Count) 个键，含 enabled）") 'ok'
+            }
+        }
+
         $lines += ''
         $lines += '# dsh-plugin-installer: auto-enable ' + $Info.Name
-        $lines += ('- id: ' + $id)
-        $lines += '  config:'
-        $lines += '    enabled: true'
+        $yamlId = Format-YamlScalar $id
+        if ($id -cmatch '^[A-Za-z_][A-Za-z0-9_./-]*$' -and $id -notmatch '^(true|false|null)$') { $yamlId = $id }
+        $lines += ('- id: ' + $yamlId)
+        if (!$mergedConfig) { $mergedConfig = [ordered]@{ enabled = $true } }
+        $lines += @(Format-YamlValue -Value $mergedConfig -Indent 2 -Prefix 'config:')
         $added += $id
     }
-    if (@($added).Count -gt 0) {
+    if ($added.Count -gt 0) {
+        Backup-ProfileFile -ProfileDir $profile.Dir -FileName 'cordis.patch.yml' | Out-Null
         $out = ($lines -join "`r`n") + "`r`n"
         [System.IO.File]::WriteAllText($patchPath, $out, (New-Object System.Text.UTF8Encoding($false)))
         Write-InstallLog ("已写入插件开关：" + ($added -join ', ')) 'ok'
@@ -756,23 +1081,21 @@ function Remove-ProfilePatchEntry {
     $profile = Get-DshProfileInfo -Name $ProfileName
     $patchPath = Join-Path $profile.Dir 'cordis.patch.yml'
     if (-not (Test-Path -LiteralPath $patchPath)) { return }
-    $lines = @(Get-Content -LiteralPath $patchPath)
+    $lines = @(Get-Content -LiteralPath $patchPath -Encoding UTF8)
     $marker = '# dsh-plugin-installer: auto-enable ' + $PluginName
     $out = New-Object System.Collections.ArrayList
-    $skip = $false
     $removed = 0
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = [string]$lines[$i]
-        if ($line.Trim() -eq $marker) { $skip = $true; $removed++; continue }
-        if ($skip) {
-            if ($line -match '^\s*-\s*id:') { continue }
-            if ($line -match '^\s+name:') { continue }
-            if ($line -match '^\s*config:\s*$') { continue }
-            if ($line -match '^\s+enabled:\s*(true|false)\s*$') { continue }
-            if ($line.Trim().Length -eq 0) { continue }
-            $skip = $false
+        if ($line -ceq $marker -and $i + 1 -lt $lines.Count -and $lines[$i + 1] -match '^-\s+id:') {
+            $removed++
+            $i++
+            $end = $i + 1
+            while ($end -lt $lines.Count -and ($lines[$end] -match '^\s+\S' -or [string]::IsNullOrWhiteSpace($lines[$end]))) { $end++ }
+            while ($end -gt $i + 1 -and [string]::IsNullOrWhiteSpace($lines[$end - 1])) { $end-- }
+            $i = $end - 1
+            continue
         }
-        if ($line.Trim().Length -eq 0 -and $out.Count -gt 0 -and ([string]$out[$out.Count - 1]).Trim().Length -eq 0) { continue }
         [void]$out.Add($line)
     }
     if ($removed -gt 0) {

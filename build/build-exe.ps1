@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 
 # 把 DSH 插件安装器打成一个单文件 exe：
 #   嵌入全部脚本/资源 → 用户双击即用，机器上只要有 Windows PowerShell 5.1（Win7+ 自带）。
@@ -16,6 +16,10 @@ $map = [ordered]@{
     'DSH-Plugin-Installer.ps1'   = 'main.ps1'
     'cli-mode.ps1'               = 'cli.ps1'
     'core\dsh-plugin-core.ps1'   = 'core-plugin.ps1'
+    'core\dsh-manage-core.ps1'   = 'core-manage.ps1'
+    'core\dsh-prompt-core.ps1'   = 'core-prompt.ps1'
+    'core\dsh-skill-core.ps1'    = 'core-skill.ps1'
+    'core\dsh-prompt-archive.ps1' = 'core-prompt-archive.ps1'
     'core\dsh-unlock-core.ps1'   = 'core-unlock.ps1'
     'core\dsh-unlock-dir.ps1'    = 'core-unlock-dir.ps1'
     'core\dsh-fallback-core.ps1' = 'core-fallback.ps1'
@@ -43,7 +47,7 @@ foreach ($src in $map.Keys) {
 }
 
 # 构建号：版本 + 时间戳（用来判断是否需要重新解压）
-$version = '1.0.0'
+$version = '1.3.3'
 $buildId = $version + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 $srcCs = [System.IO.File]::ReadAllText((Join-Path $build 'Program.cs'), [System.Text.Encoding]::UTF8)
 $genCs = $srcCs.Replace('__BUILD_ID__', $buildId)
@@ -70,10 +74,23 @@ $cscArgs = @(
 ) + $resArgs
 
 Write-Host ('编译中… 构建号 ' + $buildId)
-$out = & $csc @cscArgs 2>&1
-if ($LASTEXITCODE -ne 0) {
+# 用文件接住编译器输出，而不是管道捕获：某些受限环境（沙盒、被重定向的标准流）里
+# 管道捕获会直接失败，而重定向到文件在任何宿主下都可靠。
+# 成功与否看产物是否新生成，不看 ExitCode：个别宿主下 -PassThru 拿不到退出码。
+$outLog = Join-Path $stage 'csc.out.log'
+$errLog = Join-Path $stage 'csc.err.log'
+$argLine = ($cscArgs | ForEach-Object { if ($_ -match '\s') { '"' + $_ + '"' } else { $_ } }) -join ' '
+if (Test-Path -LiteralPath $exePath) { Remove-Item -LiteralPath $exePath -Force }
+$startedAt = (Get-Date).AddSeconds(-2)
+Start-Process -FilePath $csc -ArgumentList $argLine -NoNewWindow -Wait `
+    -RedirectStandardOutput $outLog -RedirectStandardError $errLog | Out-Null
+$out = @()
+if (Test-Path -LiteralPath $outLog) { $out += @(Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue) }
+if (Test-Path -LiteralPath $errLog) { $out += @(Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue) }
+$built = (Test-Path -LiteralPath $exePath) -and ((Get-Item -LiteralPath $exePath).LastWriteTime -ge $startedAt)
+if (-not $built) {
     $out | ForEach-Object { Write-Host $_ }
-    throw ('编译失败，exit=' + $LASTEXITCODE)
+    throw '编译失败：没有生成 exe，编译器输出见上面（或 build\stage 里的日志）。'
 }
 $out | Where-Object { $_ -match 'warning|error' } | ForEach-Object { Write-Host $_ }
 

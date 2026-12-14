@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -21,6 +21,10 @@ internal static class Program
         { "main.ps1",            @"DSH-Plugin-Installer.ps1" },
         { "cli.ps1",             @"cli-mode.ps1" },
         { "core-plugin.ps1",     @"core\dsh-plugin-core.ps1" },
+        { "core-manage.ps1",     @"core\dsh-manage-core.ps1" },
+        { "core-prompt.ps1",     @"core\dsh-prompt-core.ps1" },
+        { "core-skill.ps1",      @"core\dsh-skill-core.ps1" },
+        { "core-prompt-archive.ps1", @"core\dsh-prompt-archive.ps1" },
         { "core-unlock.ps1",     @"core\dsh-unlock-core.ps1" },
         { "core-unlock-dir.ps1", @"core\dsh-unlock-dir.ps1" },
         { "core-fallback.ps1",   @"core\dsh-fallback-core.ps1" },
@@ -37,7 +41,9 @@ internal static class Program
     private static readonly string[] CliActions = new string[]
     {
         "install", "uninstall", "status", "list", "unlock",
-        "restore-official", "autoheal", "dir-on", "dir-off", "fuse-off", "fuse-restore"
+        "restore-official", "autoheal", "dir-on", "dir-off", "fuse-off", "fuse-restore",
+        "list-plugins", "purge", "toggle-on", "toggle-off", "disable-all", "restore-all",
+        "skill-list", "skill-install", "skill-remove"
     };
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -48,6 +54,9 @@ internal static class Program
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr GetConsoleWindow();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleOutputCP(uint wCodePageID);
 
     [STAThread]
     private static int Main(string[] args)
@@ -96,7 +105,8 @@ internal static class Program
             string script;
             string[] passthrough;
 
-            if (wantsConsole && Array.IndexOf(CliActions, args[0].ToLowerInvariant()) >= 0)
+            if (wantsConsole && (Array.IndexOf(CliActions, args[0].ToLowerInvariant()) >= 0 ||
+                string.Equals(args[0], "-Action", StringComparison.OrdinalIgnoreCase)))
             {
                 // 命令行模式：直接把参数交给 cli-mode.ps1
                 script = Path.Combine(root, "cli-mode.ps1");
@@ -126,24 +136,34 @@ internal static class Program
             if (!File.Exists(psExe)) psExe = "powershell.exe";
 
             var sb = new StringBuilder();
-            sb.Append("-NoProfile -ExecutionPolicy Bypass -STA -File \"").Append(script).Append('"');
+            sb.Append("-NoProfile -ExecutionPolicy Bypass -STA -File ");
+            AppendArgument(sb, script);
             foreach (string a in passthrough)
             {
-                bool needsQuote = a.IndexOf(' ') >= 0;
                 sb.Append(' ');
-                if (needsQuote) sb.Append('"').Append(a).Append('"');
-                else sb.Append(a);
+                AppendArgument(sb, a);
             }
 
             var psi = new ProcessStartInfo(psExe, sb.ToString());
             psi.UseShellExecute = false;
             psi.CreateNoWindow = !(wantsConsole && childNeedsConsole);
             psi.WorkingDirectory = root;
-            if (wantsConsole) { psi.RedirectStandardOutput = false; }
+            bool pipeOutput = wantsConsole && Console.IsOutputRedirected;
+            bool pipeError = wantsConsole && Console.IsErrorRedirected;
+            bool pipeInput = wantsConsole && Console.IsInputRedirected;
+            // Process.Start populates STARTUPINFO std handles only when one stream is redirected.
+            psi.RedirectStandardOutput = pipeOutput;
+            psi.RedirectStandardError = pipeError;
+            psi.RedirectStandardInput = pipeInput;
 
             Process p = Process.Start(psi);
             if (p == null) { Fail("无法启动 PowerShell。"); return 1; }
+            var output = pipeOutput ? p.StandardOutput.BaseStream.CopyToAsync(Console.OpenStandardOutput()) : null;
+            var error = pipeError ? p.StandardError.BaseStream.CopyToAsync(Console.OpenStandardError()) : null;
+            if (pipeInput) p.StandardInput.Close();
             p.WaitForExit();
+            if (output != null) output.GetAwaiter().GetResult();
+            if (error != null) error.GetAwaiter().GetResult();
             int code = p.ExitCode;
             p.Dispose();
 
@@ -162,6 +182,21 @@ internal static class Program
         }
     }
 
+    private static void AppendArgument(StringBuilder sb, string arg)
+    {
+        sb.Append('"');
+        int slash = 0;
+        foreach (char c in arg)
+        {
+            if (c == '\\') { slash++; continue; }
+            sb.Append('\\', c == '"' ? slash * 2 + 1 : slash);
+            sb.Append(c);
+            slash = 0;
+        }
+        sb.Append('\\', slash * 2);
+        sb.Append('"');
+    }
+
     private static void AttachConsoleForOutput(bool hadConsole)
     {
         if (!hadConsole && !AllocConsole()) return;
@@ -174,6 +209,9 @@ internal static class Program
         var we = new StreamWriter(stderr, new UTF8Encoding(false));
         we.AutoFlush = true;
         Console.SetError(we);
+        // Windows PowerShell 5.1 inherits the active console code page. Match
+        // the UTF-8 streams above so Chinese CLI output is rendered correctly.
+        try { SetConsoleOutputCP(65001); } catch { }
         try { Console.OutputEncoding = Encoding.UTF8; } catch { }
     }
 
@@ -248,6 +286,20 @@ internal static class Program
                 using (var fs = new FileStream(dest, FileMode.Create, FileAccess.Write))
                 {
                     s.CopyTo(fs);
+                }
+                // PowerShell 5.1 treats BOM-less script resources as the active ANSI code page.
+                // Add a UTF-8 BOM to extracted UTF-8 PowerShell files so Chinese UI and source text parse correctly.
+                if (rel.EndsWith(".ps1", StringComparison.OrdinalIgnoreCase))
+                {
+                    byte[] bytes = File.ReadAllBytes(dest);
+                    if (bytes.Length < 3 || bytes[0] != 0xEF || bytes[1] != 0xBB || bytes[2] != 0xBF)
+                    {
+                        using (var fs = new FileStream(dest, FileMode.Create, FileAccess.Write))
+                        {
+                            fs.WriteByte(0xEF); fs.WriteByte(0xBB); fs.WriteByte(0xBF);
+                            fs.Write(bytes, 0, bytes.Length);
+                        }
+                    }
                 }
             }
         }
