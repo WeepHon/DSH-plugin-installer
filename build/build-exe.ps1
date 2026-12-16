@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 
 # 把 DSH 插件安装器打成一个单文件 exe：
 #   嵌入全部脚本/资源 → 用户双击即用，机器上只要有 Windows PowerShell 5.1（Win7+ 自带）。
-# 用法：powershell -ExecutionPolicy Bypass -File build\build-exe.ps1
+# 用法：pwsh -NoProfile -File .\build\build-exe.ps1
 
 $build = $PSScriptRoot
 $root = Split-Path $build -Parent
@@ -47,7 +47,7 @@ foreach ($src in $map.Keys) {
 }
 
 # 构建号：版本 + 时间戳（用来判断是否需要重新解压）
-$version = '1.3.3'
+$version = '1.3.4'
 $buildId = $version + '-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
 $srcCs = [System.IO.File]::ReadAllText((Join-Path $build 'Program.cs'), [System.Text.Encoding]::UTF8)
 $genCs = $srcCs.Replace('__BUILD_ID__', $buildId)

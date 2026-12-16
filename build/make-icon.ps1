@@ -1,9 +1,7 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
-$d = 'C:\Users\WeepHon\Documents\deepseek-harness\default-workspace\dsh-plugin-installer'
-$build = Join-Path $d 'build'
-New-Item -ItemType Directory -Path $build -Force | Out-Null
+$build = $PSScriptRoot
 $icoPath = Join-Path $build 'app.ico'
 
 function New-IconBitmap([int]$size) {
@@ -44,7 +42,7 @@ function New-IconBitmap([int]$size) {
     $pt1 = [System.Drawing.PointF]::new([single]($cx - $hw), [single]$stemBottom)
     $pt2 = [System.Drawing.PointF]::new([single]($cx + $hw), [single]$stemBottom)
     $pt3 = [System.Drawing.PointF]::new([single]$cx, [single]($size * 0.72))
-    $head.AddPolygon(@($pt1, $pt2, $pt3))
+    $head.AddPolygon([System.Drawing.PointF[]]@($pt1, $pt2, $pt3))
     $g.FillPath($white, $head)
     $head.Dispose()
 

@@ -1,6 +1,6 @@
 # DSH 插件安装器
 
-**v1.3.3** · 兼容 DSH v0.3.0-rc.2 Office 技能迁移；修复单文件版 UTF-8 脚本读取和 CLI 中文显示。
+**v1.3.4** · 修复 GitHub Actions 构建，支持从任意检出路径生成图标和编译。
 
 **不用打开 DeepSeek Harness，就能把插件装到正确的位置。**
 
@@ -152,13 +152,15 @@ DSH 会检查插件的 `peerDependencies["@deepseek-ai/dsh"]`，版本对不上�
 
 ## 构建 exe
 
+在 Windows 上从仓库根目录用 PowerShell 7 执行。
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File build\build-exe.ps1
+pwsh -NoProfile -File .\build\build-exe.ps1
 ```
 
-用 .NET Framework 自带的 `csc.exe` 编译 `build\Program.cs`，把 14 个文件作为资源嵌入，输出 `dist\DSH插件安装器.exe`（约 350 KB，无需联网、无需安装任何东西）。
+构建使用 .NET Framework 自带的 `csc.exe`，输出 `dist\DSH插件安装器.exe`。生成的 EXE 仍可使用 Windows 自带的 Windows PowerShell 5.1 运行。
 
-`build\make-icon.ps1` 用 `System.Drawing` 生成图标 `build\app.ico`。
+如需重新生成图标，执行 `pwsh -NoProfile -File .\build\make-icon.ps1`。
 
 ---
 

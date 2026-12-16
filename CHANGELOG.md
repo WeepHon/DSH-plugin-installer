@@ -1,5 +1,10 @@
 # 更新日志
 
+## 1.3.4
+
+- GitHub Actions 使用 PowerShell 7 生成图标、编译和测试，修复 Windows PowerShell 5.1 读取无 BOM 的 UTF-8 构建脚本时出现的解析错误。
+- 图标生成脚本写入项目自己的 `build` 目录，并显式使用 `PointF[]`，使其可在 PowerShell 7 下运行。
+
 ## 1.3.3
 
 - 兼容 DSH v0.3.0-rc.2 之后的技能迁移：内置 Office 指导合并为 `office`；安装 `office-docx`、`office-pptx`、`office-xlsx` 自定义技能时，在 GUI/CLI 标明它们不再覆盖内置 Office 指导。
